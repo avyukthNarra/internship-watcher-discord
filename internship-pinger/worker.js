@@ -1,4 +1,4 @@
-const DEFAULT_REPO = "avyukthNarra/-internship-watcher";
+const DEFAULT_REPO = "avyukthNarra/internship-watcher-discord";
 const WORKFLOW = "watch.yml";
 const RUNS_PER_REQUEST = 10;
 const STALE_AFTER_MS = 30 * 60 * 1000;

@@ -1,5 +1,7 @@
 # Internship Watcher
 
+> **Legacy Discord bot.** This is Avy's personal Discord alert bot, forked on 2026-11-25 from [`avyukthNarra/-internship-watcher`](https://github.com/avyukthNarra/-internship-watcher), which is becoming a Supabase-backed website. Board and filter improvements there are pulled in here by hand.
+
 This repository monitors internship postings and routes matching jobs to Discord, email, and Notion. It is designed to run from GitHub Actions or locally. GitHub's schedule is best effort, so the `*/10` cron is a request to GitHub rather than a delivery guarantee; runs can be delayed for hours.
 
 ## Architecture

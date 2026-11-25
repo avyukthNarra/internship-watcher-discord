@@ -26,7 +26,7 @@ The `internship-pinger` Cloudflare Worker is now in this repository. It triggers
 
 ## Deployment facts
 
-- Live repo: `github.com/avyukthNarra/-internship-watcher` (public, including the leading `-`; account `avyukthNarra`). Check `git remote -v` before assuming. This checkout may contain work in progress; do not imply a live rollout unless it has been verified.
+- Live repo: `github.com/avyukthNarra/internship-watcher-discord` (public; Avy's personal Discord bot, forked from `avyukthNarra/-internship-watcher` on 2026-11-25 when that repo became the Supabase website pipeline). Check `git remote -v` before assuming. This checkout may contain work in progress; do not imply a live rollout unless it has been verified.
 - The original `github.com/avyTamuGit/internship-watcher` deployment was disabled during the account migration. Do not re-enable it while the new deployment is the active path.
 - `gh` CLI is not installed on this machine. The old macOS keychain credential belongs to `avyTamuGit`; pushing to the new repo uses SSH.
 - Existing Notion history and state were carried across during migration. Do not reseed or delete state casually.
