@@ -42,10 +42,14 @@ def validate_config(cfg):
             raise ValueError("Every company needs name and ats strings")
         if company["ats"] not in BOARD_APIS:
             raise ValueError("Unsupported ATS: " + company["ats"])
+        if "top" in company and type(company["top"]) is not bool:
+            raise ValueError("Company top must be true or false")
         if company["ats"] == "workday":
             for key in ("tenant", "site", "host"):
                 if not isinstance(company.get(key), str) or not re.fullmatch(r"[A-Za-z0-9_-]+", company[key]):
                     raise ValueError("Workday needs valid tenant, site, and host strings")
+            if "max_pages" in company and (type(company["max_pages"]) is not int or not 1 <= company["max_pages"] <= 10):
+                raise ValueError("Workday max_pages must be an integer from 1 to 10")
             if not re.fullmatch(r"wd[0-9]+", company["host"]):
                 raise ValueError("Workday host must look like wd5")
         elif not isinstance(company.get("board"), str) or not company["board"].strip():
@@ -87,6 +91,8 @@ def validate_config(cfg):
         if "webhook_env" in profile and (not isinstance(profile["webhook_env"], str)
                                          or not profile["webhook_env"].startswith("DISCORD_WEBHOOK_")):
             raise ValueError("Profile webhook_env must begin DISCORD_WEBHOOK_")
+    if cfg.get("workday_source", "direct") not in ("direct", "laptop"):
+        raise ValueError("workday_source must be direct or laptop")
     _validate_alert_channels(cfg.get("alert_channels", []))
 
 
