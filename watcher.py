@@ -22,6 +22,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from email.mime.text import MIMEText
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlparse
@@ -93,6 +94,22 @@ def fetch(url, as_text=False, etag=None, track_etag=False, post_json=None, retri
         try:
             r = (requests.post(url, headers=headers, timeout=TIMEOUT, json=post_json)
                  if post_json is not None else requests.get(url, headers=headers, timeout=TIMEOUT))
+            is_workday = post_json is not None and ".myworkdayjobs.com/" in url
+            cloudflare = (is_workday and "cloudflare" in str(r.headers.get("Server", "")).lower()
+                          and "html" in str(r.headers.get("Content-Type", "")).lower())
+            if is_workday and (r.status_code == 429 or cloudflare):
+                retry = r.headers.get("Retry-After", "0")
+                try:
+                    retry_at = time.time() + min(max(0, float(retry)), WORKDAY_MAX_RETRY_AFTER)
+                except (ValueError, TypeError):
+                    try:
+                        retry_at = min(parsedate_to_datetime(retry).timestamp(), time.time() + WORKDAY_MAX_RETRY_AFTER)
+                    except (ValueError, TypeError, OverflowError):
+                        retry_at = time.time()
+                SOURCE_HEALTH[url] = {**previous, "ok": False, "skipped": True,
+                                      "error": f"HTTP {r.status_code}" if r.status_code == 429 else "Cloudflare block",
+                                      "retry_at": retry_at}
+                return None
             if r.status_code == 304 and etag:
                 SOURCE_HEALTH[url] = {**previous, "ok": True, "last_success": time.time()}
                 return NOT_MODIFIED
@@ -124,11 +141,6 @@ def get(url, etag=None, track_etag=False):
 
 def get_text(url):
     return fetch(url, as_text=True)
-
-
-def norm_key(job) -> str:
-    """Legacy fingerprint retained for compatibility; no longer used for matching."""
-    return "norm:" + re.sub(r"[^a-z0-9]+", "", (job["company"] + job["title"]).lower())
 
 
 def company_matches(company: str, keywords) -> bool:
@@ -217,7 +229,10 @@ def fetch_ashby(org: str):
 
 
 WORKDAY_PAGE_SIZE = 20
-WORKDAY_MAX_PAGES = 5
+WORKDAY_MAX_PAGES = 2
+WORKDAY_INTERVAL = 3600
+WORKDAY_MAX_RETRY_AFTER = 6 * 3600  # cap a server-supplied Retry-After
+WORKDAY_RESULTS_LOADER = None  # callable(boards) -> validated laptop results, set by pipeline.py
 
 
 def workday_posted_date(value, now=None):
@@ -237,20 +252,20 @@ def workday_posted_date(value, now=None):
         return None
 
 
-def fetch_workday(board):
-    """Fetch at most five relevance-ranked Workday pages, or fail the source."""
+def fetch_workday(board, max_pages=WORKDAY_MAX_PAGES, page_delay=0.3):
+    """Fetch up to max_pages relevance-ranked Workday pages, or fail the source."""
     tenant, site, host = board.split("/")
     url = board_url("workday", board)
     previous = dict(SOURCE_HEALTH.get(url, {}))
     jobs = []
     paths = set()
     total = None
-    for page in range(WORKDAY_MAX_PAGES):
+    for page in range(max_pages):
         offset = page * WORKDAY_PAGE_SIZE
         data = fetch(url, post_json={"appliedFacets": {}, "limit": WORKDAY_PAGE_SIZE,
                                      "offset": offset, "searchText": "intern"}, retries=1)
         if data is None:
-            SOURCE_HEALTH[url] = {**previous, "ok": False, "error": SOURCE_HEALTH[url].get("error", "Request failed")}
+            SOURCE_HEALTH[url] = {**previous, **SOURCE_HEALTH[url], "ok": False, "error": SOURCE_HEALTH[url].get("error", "Request failed")}
             return []
         if (not isinstance(data, dict) or not isinstance(data.get("jobPostings"), list)
                 or (page == 0 and (type(data.get("total")) is not int or data["total"] < 0))):
@@ -278,10 +293,10 @@ def fetch_workday(board):
                          "posted_date": workday_posted_date(j.get("postedOn"))})
         if len(items) < WORKDAY_PAGE_SIZE or offset + len(items) >= total:
             return jobs
-        if page + 1 == WORKDAY_MAX_PAGES:
+        if page + 1 == max_pages:
             SOURCE_HEALTH[url]["truncated"] = True
             return jobs
-        time.sleep(0.3)
+        time.sleep(page_delay)
     return jobs
 
 ATS_FETCHERS = {
@@ -292,11 +307,14 @@ ATS_FETCHERS = {
 }
 
 
-def _filter_digest(cfg):
+def _filter_digest(cfg, feed="simplify"):
     """Changes whenever a setting that affects which listings match changes,
     which invalidates the cached ETag."""
-    keys = ("simplify", "include_keywords", "exclude_keywords", "exclude_locations",
+    keys = (feed, "include_keywords", "exclude_keywords", "exclude_locations",
             "terms", "keep_unknown_terms")
+    if feed == "boards":
+        # Direct boards have no feed section; non-top boards also filter by channel roles.
+        keys += ("alert_channels",)
     blob = json.dumps({k: cfg.get(k) for k in keys}, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
@@ -329,7 +347,7 @@ def fetch_simplify(cfg):
     for j in data:
         if not j.get("active") or not j.get("is_visible", True):
             continue
-        if j.get("date_posted", 0) < cutoff:
+        if isinstance(j.get("date_posted"), (int, float)) and j["date_posted"] < cutoff:
             continue
         company = j.get("company_name", "")
         category = j.get("category") or ""
@@ -351,6 +369,7 @@ def fetch_simplify(cfg):
             "location": ", ".join(j.get("locations", [])[:3]),
             "url": j.get("url", ""),
             "category": category,
+            "date_posted": j.get("date_posted"),
         }
         if not by_company:
             job["via_category"] = True  # wanted for its category, not a company you track
@@ -375,7 +394,7 @@ def fetch_vanshb03(cfg):
     for j in source_items(feed.get("url", VANSHB03_URL)):
         if not j.get("active") or not j.get("is_visible", True):
             continue
-        if (j.get("date_posted") or 0) < cutoff:
+        if isinstance(j.get("date_posted"), (int, float)) and j["date_posted"] < cutoff:
             continue
         out.append({
             "id": f"vanshb03:{j.get('id')}",
@@ -384,6 +403,7 @@ def fetch_vanshb03(cfg):
             "title": j.get("title") or "",
             "location": ", ".join((j.get("locations") or [])[:3]),
             "url": j.get("url") or "",
+            "date_posted": j.get("date_posted"),
         })
     return out
 
@@ -434,6 +454,7 @@ def fetch_jobright(cfg):
                     "title": m["title"],
                     "location": m["location"],
                     "url": canonical_url(m["url"]),
+                    "date_posted": posted.timestamp(),
                 }
             )
         if not parsed_rows:
@@ -509,14 +530,16 @@ def notify_email(cfg, jobs):
 
 class DiscoveredJobs(list):
     """Filtered jobs plus successful board snapshots, before filtering."""
-    def __init__(self, jobs, boards):
+    def __init__(self, jobs, boards, feeds=None):
         super().__init__(jobs)
         self.boards = boards
+        self.feeds = feeds or set()
 
 
 def discover(cfg):
     jobs = []
     boards = {}
+    feeds = set()
     include = cfg.get("include_keywords", ["intern"])
     exclude = cfg.get("exclude_keywords", [])
 
@@ -530,26 +553,100 @@ def discover(cfg):
                 "ok": False, "error": type(exc).__name__}
             return c, []
 
-    print(f"Checking {len(cfg.get('companies', []))} company boards...")
+    companies = cfg.get("companies", [])
+    workday = [c for c in companies if c["ats"] == "workday"]
+    others = [c for c in companies if c["ats"] != "workday"]
+    # pipeline.py sets WORKDAY_RESULTS_LOADER to read laptop results from Supabase.
+    use_laptop = WORKDAY_RESULTS_LOADER is not None
+    laptop = None
+    if use_laptop and workday:
+        try:
+            laptop = WORKDAY_RESULTS_LOADER([company_board(c) for c in workday])
+        except Exception as exc:  # a missing table, stale row or DB error only skips Workday
+            print(f"[warn] Laptop Workday results unavailable: {type(exc).__name__}")
+    blocked = False
+    retry_at = max((SOURCE_HEALTH.get(board_url("workday", company_board(c)), {}).get("retry_at", 0) for c in workday), default=0)
+    last_attempt = max((SOURCE_HEALTH.get(board_url("workday", company_board(c)), {}).get("last_attempt", 0) for c in workday), default=0)
+    def workday_jobs(c):
+        nonlocal blocked
+        board = company_board(c)
+        url = board_url("workday", board)
+        previous = SOURCE_HEALTH.get(url, {})
+        now = time.time()
+        if use_laptop:
+            result = laptop["boards"].get(board) if laptop else None
+            if result and result["ok"]:
+                SOURCE_HEALTH[url] = {"ok": True, "last_success": now}
+                return c, result["jobs"]
+            SOURCE_HEALTH[url] = {**previous, "ok": False, "skipped": True,
+                                  "error": "laptop results stale" if laptop is None else "laptop board skipped"}
+            return c, []
+        if blocked or now < retry_at or now - last_attempt < WORKDAY_INTERVAL:
+            SOURCE_HEALTH[url] = {**previous, "ok": False, "skipped": True,
+                                  "error": "Workday blocked" if blocked or now < retry_at else "Workday hourly throttle"}
+            return c, []
+        SOURCE_HEALTH[url] = {k: v for k, v in previous.items() if k not in ("skipped", "retry_at")}
+        company, found = company_jobs(c)
+        record = SOURCE_HEALTH[url]
+        SOURCE_HEALTH[url] = {**record, "last_attempt": now}
+        blocked = bool(record.get("skipped"))
+        return company, found
+
+    print(f"Checking {len(companies)} company boards...")
     with ThreadPoolExecutor(max_workers=16) as executor:
-        for company, found in executor.map(company_jobs, cfg.get("companies", [])):
-            jobs.extend({**j, "company": company["name"]} for j in found)
-            key = company["ats"] + ":" + company_board(company)
-            url = board_url(company["ats"], company_board(company))
-            if SOURCE_HEALTH.get(url, {}).get("ok"):
-                boards[key] = found
+        other_results = list(executor.map(company_jobs, others))
+    roles = _keyword_regex(tuple(r for ch in cfg.get("alert_channels", []) for r in ch.get("roles", [])))
+    for company, found in other_results + [workday_jobs(c) for c in workday]:
+        # Non-top boards are broad employers: keep only titles in a configured role.
+        wanted = found if company.get("top", True) or roles is None else [
+            j for j in found if roles.search((j.get("title") or "").lower())]
+        jobs.extend({**j, "company": company["name"], "feed": "boards"} for j in wanted)
+        key = company["ats"] + ":" + company_board(company)
+        url = board_url(company["ats"], company_board(company))
+        if SOURCE_HEALTH.get(url, {}).get("ok"):
+            boards[key] = found
+    if boards:
+        feeds.add("boards")
     for name, fetcher in (("simplify", fetch_simplify), ("vanshb03", fetch_vanshb03),
                            ("jobright", fetch_jobright)):
         if cfg.get(name, {}).get("enabled", name == "simplify"):
             try:
-                jobs.extend({**j, "agg": True} for j in fetcher(cfg))
+                before = dict(SOURCE_HEALTH)
+                jobs.extend({**j, "agg": True, "feed": name} for j in fetcher(cfg))
+                urls = ([cfg.get(name, {}).get("url", SIMPLIFY_URL if name == "simplify" else VANSHB03_URL)]
+                        if name != "jobright" else
+                        [f"https://raw.githubusercontent.com/jobright-ai/{repo}/master/README.md"
+                         for repo in cfg.get(name, {}).get("repos", [])])
+                if urls and all(SOURCE_HEALTH.get(url) is not before.get(url)
+                                and SOURCE_HEALTH.get(url, {}).get("ok") for url in urls):
+                    feeds.add(name)
             except (KeyError, TypeError, ValueError, AttributeError) as exc:
                 SOURCE_HEALTH[name] = {"ok": False, "error": type(exc).__name__}
     terms = cfg.get("terms", cfg.get("simplify", {}).get("terms", []))
     jobs = [clean_job(j) for j in jobs]
     return DiscoveredJobs([j for j in jobs if matches(j["title"], include, exclude)
                            and not location_excluded(j.get("location", ""), cfg.get("exclude_locations", []))
-                           and term_matches(j, terms, cfg.get("keep_unknown_terms", True))], boards)
+                           and term_matches(j, terms, cfg.get("keep_unknown_terms", True))], boards, feeds)
+
+
+def seed_feed_changes(jobs, seen, ledger, cfg, last_scan, successful_feeds):
+    """Seed newly matched historical jobs while retaining post-scan alerts."""
+    filters = ledger.setdefault("feed_filters", {})
+    # A fresh install (no completed scan yet) has no history to protect, so it delivers normally.
+    changed = {job.get("feed") for job in jobs if job.get("feed")
+               and filters.get(job["feed"]) != _filter_digest(cfg, job["feed"])
+               } if isinstance(last_scan, (int, float)) else set()
+    count = 0
+    for job in jobs:
+        posted = job.get("date_posted")
+        if (job.get("feed") in changed and job["id"] not in seen
+                and (not isinstance(posted, (int, float)) or not isinstance(last_scan, (int, float))
+                     or posted <= last_scan)):
+            seen.add(job["id"])
+            count += 1
+    for name in successful_feeds:
+        filters[name] = _filter_digest(cfg, name)
+    return count
 
 
 def seeded_boards(ledger, seen, previous_sources, companies):
@@ -592,9 +689,14 @@ def select_new(jobs, seen, ledger, now, ttl_days=DEFAULT_DEDUP_DAYS):
 
 def destinations(job, cfg):
     result = []
-    top_names = {c["name"].lower() for c in cfg.get("companies", [])}
-    top = ((job["id"].split(":", 1)[0] in ("greenhouse", "lever", "ashby", "simplify")
-            and not job.get("via_category"))
+    companies = cfg.get("companies", [])
+    top_names = {c["name"].lower() for c in companies if c.get("top", True)}
+    # Boards marked "top": false are read directly for coverage but post to the main channel.
+    non_top = {c["name"].lower() for c in companies if not c.get("top", True)}
+    source = job["id"].split(":", 1)[0]
+    top = ((source in ("greenhouse", "lever", "ashby", "simplify")
+            and not job.get("via_category")
+            and not (source != "simplify" and job["company"].lower() in non_top))
            or job["company"].lower() in top_names
            or company_matches(job["company"], cfg.get("simplify", {}).get("company_keywords", [])))
     hook = "DISCORD_WEBHOOK_URL_TOP" if top and os.environ.get("DISCORD_WEBHOOK_URL_TOP") else "DISCORD_WEBHOOK_URL"
@@ -733,7 +835,7 @@ def track_source_issues(health, previous_sources, cfg):
             close_source_issue(previous["issue"])
     opened = []
     for url, source in sorted(sources.items()):
-        if (not source.get("ok") and now - source["failing_since"] >= SOURCE_ALERT_AFTER
+        if (not source.get("ok") and not source.get("skipped") and now - source["failing_since"] >= SOURCE_ALERT_AFTER
                 and not source.get("issue") and (number := open_source_issue(url, source, cfg, now))):
             source["issue"] = number
             opened.append(number)
@@ -771,6 +873,9 @@ def main(argv=None):
     SOURCE_HEALTH.clear()
     SOURCE_HEALTH.update(previous_health.get("sources", {}))
     previous_sources = dict(SOURCE_HEALTH)
+    sim_url = cfg.get("simplify", {}).get("url", SIMPLIFY_URL)
+    if sim_url in SOURCE_HEALTH and ledger.get("feed_filters", {}).get("simplify") != _filter_digest(cfg):
+        SOURCE_HEALTH[sim_url] = {**SOURCE_HEALTH.get(sim_url, {}), "filter_digest": None}
     seeded = seeded_boards(ledger, seen, previous_sources, cfg.get("companies", []))
     all_jobs = discover(cfg)
     for source, jobs in getattr(all_jobs, "boards", {}).items():
@@ -778,6 +883,9 @@ def main(argv=None):
             seen.update(job["id"] for job in jobs)
             seeded.add(source)
     ledger["seeded_sources"] = sorted(seeded)
+    quiet = seed_feed_changes(all_jobs, seen, ledger, cfg, previous_health.get("last_completed_scan"),
+                              getattr(all_jobs, "feeds", set()))
+    print(f"Quietly seeded {quiet} aggregate postings after filter changes.")
     # Fetchers replace a source record on every attempt. An unchanged object
     # belongs to a source no longer polled and must not stay in current health.
     current_sources = {url: record for url, record in SOURCE_HEALTH.items()

@@ -120,7 +120,7 @@ class IdentityTests(unittest.TestCase):
 
     def test_old_norm_does_not_hide_new_season(self):
         j = job('simplify:new', agg=True, terms=['Summer 2027'])
-        seen = {watcher.norm_key(j)}
+        seen = {'norm:' + (j['company'] + j['title']).lower().replace(' ', '')}  # legacy key format
         self.assertEqual(watcher.select_new([j], seen, {}, 100), [j])
 
     def test_same_url_cross_source_dedup(self):
