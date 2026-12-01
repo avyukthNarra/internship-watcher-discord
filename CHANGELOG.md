@@ -9,6 +9,7 @@ For semver here, a major bump means a breaking change to `config.json`, the stat
 ## [Unreleased]
 
 - Ported from the website repo (avyukthNarra/-internship-watcher, 2026-11-30): 103 more verified company boards (44 Greenhouse, 22 Ashby, 13 Lever, 27 Workday) and the removal of unreachable Workday boards; `"top": false` boards (read for coverage, only alert-channel roles kept, posted to the main channel); broader role keywords and a Product channel (`DISCORD_WEBHOOK_PRODUCT` via `PERSONAL_WEBHOOKS_JSON`); `Fall 2027` in `terms`; Workday HTTP 429/Cloudflare blocks mark the board skipped instead of down, with hourly direct Workday scans; one identity for a Workday posting across feeds and its board; and quiet re-seeding for direct boards so new boards don't post their backlog.
+- Removed the xAI (Greenhouse) and Cursor (Ashby) boards: both return HTTP 404. xAI stays a Simplify company keyword.
 
 - Workday scans now stop after the first 100 relevance-ranked search results and do not retry rate-limit or server errors.
 

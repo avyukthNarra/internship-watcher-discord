@@ -311,11 +311,6 @@
       "board": "block"
     },
     {
-      "name": "xAI",
-      "ats": "greenhouse",
-      "board": "xai"
-    },
-    {
       "name": "Stability AI",
       "ats": "greenhouse",
       "board": "stabilityai"
@@ -464,11 +459,6 @@
       "name": "ElevenLabs",
       "ats": "ashby",
       "board": "elevenlabs"
-    },
-    {
-      "name": "Cursor (Anysphere)",
-      "ats": "ashby",
-      "board": "cursor"
     },
     {
       "name": "Character.AI",
