@@ -5,7 +5,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import notion_sync
 import watcher
 
 
@@ -51,24 +50,16 @@ class PipelineTests(unittest.TestCase):
         }
         return response
 
-    def run_with_source(self, responses, notify, notion_log, notion_run=None):
+    def run_with_source(self, responses, notify):
         response_iter = iter(responses)
 
         def get(*args, **kwargs):
             return next(response_iter)
 
-        if notion_run is None:
-            notion_run = Mock()
-        env = {
-            "DISCORD_WEBHOOK_URL": "https://discord.test/hook",
-            "NOTION_TOKEN": "token",
-            "NOTION_PARENT_PAGE_ID": "parent",
-        }
+        env = {"DISCORD_WEBHOOK_URL": "https://discord.test/hook"}
         return patch.dict(os.environ, env, clear=True), patch.object(
             watcher.requests, "get", side_effect=get
         ), patch.object(watcher, "notify_discord", side_effect=notify), patch.object(
-            notion_sync, "log_master", side_effect=notion_log
-        ), patch.object(notion_sync, "run", notion_run), patch.object(
             watcher.time, "sleep"
         )
 
@@ -84,17 +75,12 @@ class PipelineTests(unittest.TestCase):
             }}],
             set(),
         ))
-        notion_log = Mock(return_value=True)
-        contexts = self.run_with_source(
-            [self.response(), self.response()], notify, notion_log
-        )
-        with contexts[0], contexts[1], contexts[2] as send, contexts[3] as log, contexts[4] as sync, contexts[5]:
+        contexts = self.run_with_source([self.response(), self.response()], notify)
+        with contexts[0], contexts[1], contexts[2] as send, contexts[3]:
             self.assertEqual(watcher.main([]), 0)
             self.assertEqual(watcher.main([]), 0)
 
         self.assertEqual(send.call_count, 1)
-        self.assertEqual(log.call_count, 1)
-        self.assertEqual(sync.call_count, 2)
         self.assertEqual(json.loads((self.root / "delivery_state.json").read_text())["pending"], {})
         health = json.loads((self.root / "health.json").read_text())
         self.assertEqual(health["failed_sources"], 0)
@@ -109,13 +95,11 @@ class PipelineTests(unittest.TestCase):
             "url": "https://boards.greenhouse.io/acme/jobs/17",
         }
         notify = Mock(return_value=([{"mid": "m", "cid": "c", "ts": 1, "job": job}], set()))
-        notion_log = Mock(return_value=True)
         contexts = self.run_with_source(
             [self.response(), self.response(404), self.response(404), self.response(404)],
             notify,
-            notion_log,
         )
-        with contexts[0], contexts[1], contexts[2], contexts[3], contexts[4], contexts[5]:
+        with contexts[0], contexts[1], contexts[2], contexts[3]:
             self.assertEqual(watcher.main([]), 0)
             self.assertEqual(watcher.main([]), 0)
 
@@ -134,11 +118,8 @@ class PipelineTests(unittest.TestCase):
         (self.root / "health.json").write_text(json.dumps({"sources": {
             url: {"ok": False, "error": "HTTP 404", "failing_since": started}}}))
         notify = Mock(return_value=([], set()))
-        contexts = self.run_with_source(
-            [self.response(404), self.response()],
-            notify, Mock(return_value=True),
-        )
-        with contexts[0], contexts[1], contexts[2], contexts[3], contexts[4], contexts[5]:
+        contexts = self.run_with_source([self.response(404), self.response()], notify)
+        with contexts[0], contexts[1], contexts[2], contexts[3]:
             self.assertEqual(watcher.main([]), 1)
             health = json.loads((self.root / "health.json").read_text())
             self.assertEqual(health["stale_failed_sources"], 1)
@@ -165,20 +146,13 @@ class PipelineTests(unittest.TestCase):
             return ([{"mid": "m-good", "cid": "c", "ts": 1, "job": jobs[0]}], set())
 
         notify = Mock(side_effect=post)
-        notion_log = Mock(return_value=True)
         contexts = (
-            patch.dict(os.environ, {
-                "DISCORD_WEBHOOK_URL": "https://discord.test/hook",
-                "NOTION_TOKEN": "token",
-                "NOTION_PARENT_PAGE_ID": "parent",
-            }, clear=True),
+            patch.dict(os.environ, {"DISCORD_WEBHOOK_URL": "https://discord.test/hook"}, clear=True),
             patch.object(watcher.requests, "get", side_effect=get),
             patch.object(watcher, "notify_discord", side_effect=notify),
-            patch.object(notion_sync, "log_master", side_effect=notion_log),
-            patch.object(notion_sync, "run"),
             patch.object(watcher.time, "sleep"),
         )
-        with contexts[0], contexts[1], contexts[2], contexts[3], contexts[4], contexts[5]:
+        with contexts[0], contexts[1], contexts[2], contexts[3]:
             self.assertEqual(watcher.main([]), 0)
 
         state = json.loads((self.root / "delivery_state.json").read_text())
@@ -188,7 +162,6 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(health["failed_sources"], 1)
         self.assertEqual(health["pending_deliveries"], 0)
         self.assertEqual(notify.call_count, 1)
-        self.assertEqual(notion_log.call_count, 1)
 
     def test_sync_failure_keeps_sent_state_and_recovers_without_duplicate(self):
         job = {
@@ -199,12 +172,17 @@ class PipelineTests(unittest.TestCase):
             "url": "https://boards.greenhouse.io/acme/jobs/17",
         }
         notify = Mock(return_value=([{"mid": "m", "cid": "c", "ts": 1, "job": job}], set()))
-        notion_log = Mock(return_value=True)
-        sync = Mock(side_effect=[RuntimeError("temporary sync outage"), None])
-        contexts = self.run_with_source(
-            [self.response(), self.response()], notify, notion_log, sync
-        )
-        with contexts[0], contexts[1], contexts[2], contexts[3], contexts[4], contexts[5]:
+        deliver = watcher.deliver
+        outages = [RuntimeError("temporary sync outage")]
+
+        def deliver_then_fail_once(*args):
+            deliver(*args)
+            if outages:
+                raise outages.pop()
+
+        contexts = self.run_with_source([self.response(), self.response()], notify)
+        with contexts[0], contexts[1], contexts[2], contexts[3], \
+             patch.object(watcher, "deliver", side_effect=deliver_then_fail_once) as sync:
             self.assertEqual(watcher.main([]), 1)
             first_health = json.loads((self.root / "health.json").read_text())
             self.assertEqual(first_health["sync_error"], "RuntimeError")
@@ -224,8 +202,8 @@ class PipelineTests(unittest.TestCase):
         second.json.return_value["jobs"].append({"id": 19, "title": "Intern", "location": {},
                                                 "absolute_url": "https://example.com/19"})
         notify = Mock(side_effect=lambda hook, jobs: ([{"mid": "m", "cid": "c", "ts": 1, "job": jobs[0]}], set()))
-        contexts = self.run_with_source([first, second], notify, Mock(return_value=True))
-        with contexts[0], contexts[1], contexts[2], contexts[3] as log, contexts[4], contexts[5], \
+        contexts = self.run_with_source([first, second], notify)
+        with contexts[0], contexts[1], contexts[2], contexts[3], \
              patch.dict(os.environ, {"SMTP_USER": "user", "SMTP_PASS": "pass"}), \
              patch.object(watcher, "notify_email") as email:
             self.assertEqual(watcher.main([]), 0)
@@ -233,7 +211,6 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(state["seeded_sources"], ["greenhouse:acme"])
             self.assertIn("greenhouse:acme:18", state["known_ids"])
             notify.assert_not_called()
-            log.assert_not_called()
             email.assert_not_called()
             self.assertEqual(watcher.main([]), 0)
         self.assertEqual(notify.call_count, 1)
@@ -252,15 +229,14 @@ class PipelineTests(unittest.TestCase):
         first_response = Mock(status_code=200, json=lambda: {"total": 1, "jobPostings": [listing]})
         second_response = Mock(status_code=200, json=lambda: {"total": 2, "jobPostings": [listing, second]})
         notify = Mock(side_effect=lambda hook, jobs: ([{"mid": "m", "cid": "c", "ts": 1, "job": jobs[0]}], set()))
-        contexts = self.run_with_source([], notify, Mock(return_value=True))
-        with contexts[0], contexts[1], contexts[2], contexts[3] as log, contexts[4], contexts[5], \
+        contexts = self.run_with_source([], notify)
+        with contexts[0], contexts[1], contexts[2], contexts[3], \
              patch.object(watcher.requests, "post", side_effect=[first_response, second_response]):
             self.assertEqual(watcher.main([]), 0)
             state = json.loads((self.root / "delivery_state.json").read_text())
             self.assertEqual(state["seeded_sources"], ["workday:nvidia/NVIDIAExternalCareerSite/wd5"])
             self.assertIn("workday:nvidia/NVIDIAExternalCareerSite/wd5:" + listing["externalPath"], state["known_ids"])
             notify.assert_not_called()
-            log.assert_not_called()
             with patch.object(watcher, "WORKDAY_INTERVAL", 0):
                 self.assertEqual(watcher.main([]), 0)
         self.assertEqual(notify.call_count, 1)
@@ -270,8 +246,8 @@ class PipelineTests(unittest.TestCase):
     def test_failed_first_fetch_retries_silent_seed(self):
         (self.root / "delivery_state.json").write_text('{"seeded_sources": []}')
         notify = Mock(return_value=([], set()))
-        contexts = self.run_with_source([self.response(404), self.response()], notify, Mock(return_value=True))
-        with contexts[0], contexts[1], contexts[2], contexts[3], contexts[4], contexts[5]:
+        contexts = self.run_with_source([self.response(404), self.response()], notify)
+        with contexts[0], contexts[1], contexts[2], contexts[3]:
             self.assertEqual(watcher.main([]), 0)
             self.assertEqual(json.loads((self.root / "delivery_state.json").read_text())["seeded_sources"], [])
             self.assertEqual(watcher.main([]), 0)
@@ -291,8 +267,8 @@ class PipelineTests(unittest.TestCase):
     def test_dry_run_does_not_persist_seed(self):
         (self.root / "delivery_state.json").write_text('{"seeded_sources": []}')
         before = {p.name: p.read_bytes() for p in self.root.iterdir()}
-        contexts = self.run_with_source([self.response()], Mock(), Mock())
-        with contexts[0], contexts[1], contexts[2], contexts[3], contexts[4], contexts[5]:
+        contexts = self.run_with_source([self.response()], Mock())
+        with contexts[0], contexts[1], contexts[2], contexts[3]:
             self.assertEqual(watcher.main(["--dry-run"]), 0)
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.root.iterdir()})
 

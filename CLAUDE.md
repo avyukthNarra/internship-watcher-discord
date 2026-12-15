@@ -2,7 +2,7 @@
 
 ## What this is
 
-An internship alert and application-tracking system. The main watcher reads configured company boards plus SimplifyJobs, vanshb03, and Jobright feeds, filters every source, and routes individual postings to Discord, email, and Notion. It can run from GitHub Actions or locally. The GitHub `*/10` schedule is best effort and must not be documented as a ten-minute guarantee.
+An internship alert system. The main watcher reads configured company boards plus SimplifyJobs, vanshb03, and Jobright feeds, filters every source, and routes individual postings to Discord and email. It can run from GitHub Actions or locally. The GitHub `*/10` schedule is best effort and must not be documented as a ten-minute guarantee.
 
 The `internship-pinger` Cloudflare Worker is now in this repository. It triggers `watch.yml`, monitors completed main-branch runs, and sends hourly stale/failure warnings. Keep worker changes and watcher changes conceptually separate; its README and Node test are part of the repository.
 
@@ -13,24 +13,20 @@ The `internship-pinger` Cloudflare Worker is now in this repository. It triggers
 - Wayve uses Ashby (`wayve`). Postman moved to Workday and is covered through the aggregate feeds, including an explicit SimplifyJobs company keyword; do not restore its dead Greenhouse entry or claim direct Workday coverage.
 - Filtering applies to all sources. Top-level `terms` is the season filter for every source; `simplify.terms` is only a backward-compatible fallback when top-level `terms` is absent. Unknown season terms are retained by default and can be controlled with `keep_unknown_terms`; profile terms can be configured independently.
 - `job_utils.py` canonicalizes URLs while preserving meaningful query parameters. Exact job identities persist. Cross-source fuzzy fingerprints expire after `dedup_days` (default 30). Legacy `norm:` entries in state are ignored for matching, not removed.
-- `delivery_state.json` is the durable per-destination queue for Discord, email, and Notion. `max_discord_per_run` defaults to 50. Discord uses individual posts and keeps 📌 pins; there are no digest messages.
+- `delivery_state.json` is the durable per-destination queue for Discord and email. `max_discord_per_run` defaults to 50. Discord uses individual posts; there are no digest messages.
 - `health.json` records the last completed scan, source health, pending deliveries, and sync errors. A failed run leaves checkpointed work for retry.
 - A source down 5h+ does not fail the run: the watcher opens one `source-down` GitHub issue (number kept in `health.json`), closes it when the source recovers, and dispatches `source-doctor.yml`, where Claude investigates and opens a PR. Only a broad outage (more than `MAX_STALE_SOURCES` (5) stale sources, or `BROAD_OUTAGE_FRACTION` (10%) of sources), pending deliveries, or sync errors fail the run. Deliveries that keep failing are parked in `delivery_state.json["dead"]` and do not count as pending. The doctor is off unless the repository variable `SOURCE_DOCTOR_ENABLED` is `true`, and it also needs a `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` secret. Keep it off while `main` is unprotected: it reads untrusted pages with write access.
-- `notion_state.json` durably tracks `pending_pins` and `pending_applied`. Applied rows set `Applied On` and a follow-up date; `follow_up_days` defaults to 14, supports per-profile overrides, and `0` disables the date. Stats report status counts and due follow-ups.
-- Notion upserts query existing rows by canonical job identity, including legacy rows, so existing history does not need a reseed migration. Previously stripped URLs are not automatically repairable.
-- Applied-link parsing may fetch HTML metadata after trying ATS APIs. Do not claim that the project never fetches HTML.
-- Notion pin and applied-link collection is separate from delivery; preserve the queue/cursor checkpoints when changing these helpers. Notion retry errors are recorded only when a request finally fails; ambiguous creates are not blindly retried.
-- Config defaults include explicit `terms`, `keep_unknown_terms`, `dedup_days` 30, `max_discord_per_run` 50, `follow_up_days` 14, and an empty `profiles` object. Personal `profiles` are keyed by Discord user ID and may specify roles, companies, locations, terms, unknown-term handling, webhook environment variable, and follow-up interval. Profiles affect optional notification routing and follow-up settings; they do not gate explicit saved/applied actions.
+- Config defaults include explicit `terms`, `keep_unknown_terms`, `dedup_days` 30, `max_discord_per_run` 50, `follow_up_days` 14, and an empty `profiles` object. Personal `profiles` are keyed by Discord user ID and may specify roles, companies, locations, terms, unknown-term handling, webhook environment variable, and follow-up interval. Profiles affect notification routing. Legacy follow-up settings are inert.
 - `PERSONAL_WEBHOOKS_JSON` is a GitHub secret containing a JSON mapping from `DISCORD_WEBHOOK_*` variable names to URLs. The workflow imports it into the environment before running the watcher; `profile.webhook_env` must use that prefix. Keep examples redacted and do not add workflow changes for ordinary profile configuration.
-- A webhook timeout can represent an accepted Discord request, so duplicate Discord posts remain possible. Do not claim exactly-once delivery. Existing Notion-row scans reduce duplicates.
+- A webhook timeout can represent an accepted Discord request, so duplicate Discord posts remain possible. Do not claim exactly-once delivery.
 
 ## Deployment facts
 
 - Live repo: `github.com/avyukthNarra/internship-watcher-discord` (public; Avy's personal Discord bot, forked from `avyukthNarra/-internship-watcher` on 2026-11-25 when that repo became the Supabase website pipeline). Check `git remote -v` before assuming. This checkout may contain work in progress; do not imply a live rollout unless it has been verified.
 - The original `github.com/avyTamuGit/internship-watcher` deployment was disabled during the account migration. Do not re-enable it while the new deployment is the active path.
 - `gh` CLI is not installed on this machine. The old macOS keychain credential belongs to `avyTamuGit`; pushing to the new repo uses SSH.
-- Existing Notion history and state were carried across during migration. Do not reseed or delete state casually.
-- Secrets normally include Discord webhooks, `DISCORD_BOT_TOKEN`, `APPLIED_CHANNEL_ID`, `NOTION_TOKEN`, and `NOTION_PARENT_PAGE_ID`; SMTP secrets are optional.
+- The retired tracker’s checkpoints remain archived for snapshot compatibility. Do not reseed or delete state casually.
+- Discord delivery uses webhook secrets. SMTP secrets are optional.
 
 ## Working rules
 

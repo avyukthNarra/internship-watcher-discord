@@ -41,7 +41,7 @@ def clean_text(value):
 
 def clean_job(job):
     """Normalize untrusted feed fields so one odd posting cannot crash a run
-    or produce an invalid Discord/Notion payload. Non-http(s) URLs are blanked."""
+    or produce an invalid Discord payload. Non-http(s) URLs are blanked."""
     cleaned = dict(job)
     for field in ('company', 'title', 'location', 'url'):
         cleaned[field] = clean_text(job.get(field))

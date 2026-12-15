@@ -2,7 +2,6 @@ import unittest
 from unittest.mock import Mock, patch
 
 import net_safety
-import notion_sync as notion
 
 
 def resolves_to(mapping):
@@ -19,11 +18,6 @@ class HostTests(unittest.TestCase):
         self.assertTrue(net_safety.host_is("GREENHOUSE.IO.", "greenhouse.io"))
         self.assertFalse(net_safety.host_is("evilgreenhouse.io", "greenhouse.io"))
         self.assertFalse(net_safety.host_is(None, "greenhouse.io"))
-
-    def test_lookalike_host_is_not_treated_as_an_ats(self):
-        with patch.object(notion, "_json") as api:
-            self.assertIsNone(notion._ats_api("https://evilgreenhouse.io/acme/jobs/1"))
-        api.assert_not_called()
 
 
 class PublicUrlTests(unittest.TestCase):

@@ -134,7 +134,6 @@ def notifications_enabled(cfg, environ=None):
     return bool(
         any(environ.get(key) for key in ("DISCORD_WEBHOOK_URL", "DISCORD_WEBHOOK_URL_TOP"))
         or (environ.get("SMTP_USER") and environ.get("SMTP_PASS"))
-        or (environ.get("NOTION_TOKEN") and environ.get("NOTION_PARENT_PAGE_ID"))
         or any(environ.get(profile.get("webhook_env", ""))
                for profile in [*cfg.get("profiles", {}).values(), *cfg.get("alert_channels", [])])
     )
