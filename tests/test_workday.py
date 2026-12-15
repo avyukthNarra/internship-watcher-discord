@@ -7,7 +7,6 @@ from unittest.mock import Mock, patch
 
 import watcher
 import verify_boards
-import notion_sync
 from job_feeds import board_url
 from project_config import validate_config
 
@@ -112,13 +111,6 @@ class WorkdayTests(unittest.TestCase):
         self.assertFalse(watcher.SOURCE_HEALTH[board_url('workday', BOARD)]['ok'])
         self.assertNotIn('workday:' + BOARD, watcher.seeded_boards({}, set(), {}, [company]))
         self.assertIn('workday:' + BOARD, watcher.seeded_boards({}, set(), {board_url('workday', BOARD): {}}, [company]))
-
-    def test_notion_board_mapping_accepts_workday(self):
-        companies = [{'name': 'NVIDIA', 'ats': 'workday', 'tenant': 'nvidia',
-                      'site': 'NVIDIAExternalCareerSite', 'host': 'wd5'},
-                     {'name': 'Acme', 'ats': 'greenhouse', 'board': 'acme'}]
-        with patch.object(notion_sync, 'load_json', return_value={'companies': companies}):
-            self.assertEqual(notion_sync._config_boards(), {'acme': ('greenhouse', 'acme'), 'nvidia': ('workday', BOARD)})
 
     def test_config_and_verifier(self):
         company = {'name': 'NVIDIA', 'ats': 'workday', 'tenant': 'nvidia', 'site': 'NVIDIAExternalCareerSite', 'host': 'wd5'}

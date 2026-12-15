@@ -8,19 +8,12 @@ from unittest.mock import Mock, patch
 
 import requests
 import watcher
-import notion_sync as notion
 from job_utils import canonical_url, job_identity, job_terms, fingerprint, term_matches, preference_matches, load_json
 
 
 def job(jid='greenhouse:example:123', **kwargs):
     return dict(id=jid, company='Example', title='SWE Intern', location='Austin, TX',
                 url='https://boards.greenhouse.io/example/jobs/123', **kwargs)
-
-
-def page(j, status='Saved', pid='page-1'):
-    return {'id': pid, 'properties': {
-        'Link': {'url': j['url']}, 'Status': {'select': {'name': status}},
-        'Role': {'title': [{'plain_text': j['title']}]}}}
 
 
 class UnknownSeasonTests(unittest.TestCase):
@@ -280,23 +273,37 @@ class DeliveryTests(unittest.TestCase):
 
     def test_destinations_independent_and_budget_preserves_backlog(self):
         j = job()
-        ledger = {'pending': {j['id']: {'job': j, 'destinations': ['discord:HOOK', 'notion']}}}
+        ledger = {'pending': {j['id']: {'job': j, 'destinations': ['discord:HOOK', 'email']}}}
         with patch.dict(os.environ, {'HOOK': 'test'}), \
-             patch.object(watcher, 'notify_discord') as send, patch.object(notion, 'log_master', return_value=True):
+             patch.object(watcher, 'notify_discord') as send, patch.object(watcher, 'notify_email'):
             watcher.deliver(ledger, {'max_discord_per_run': 0}, {}, lambda: None)
             send.assert_not_called()
         self.assertEqual(ledger['pending'][j['id']]['destinations'], ['discord:HOOK'])
 
     def test_completed_destinations_not_repeated(self):
         j = job()
-        ledger = {'pending': {j['id']: {'job': j, 'destinations': ['discord:HOOK', 'notion']}}}
+        ledger = {'pending': {j['id']: {'job': j, 'destinations': ['discord:HOOK', 'email']}}}
         with patch.dict(os.environ, {'HOOK': 'test'}), \
              patch.object(watcher, 'notify_discord', return_value=([{'mid': 'm', 'cid': 'c', 'ts': 1, 'job': j}], set())) as send, \
-             patch.object(notion, 'log_master', side_effect=[False, True]):
+             patch.object(watcher, 'notify_email', side_effect=[ValueError('x'), None]):
             watcher.deliver(ledger, {}, {}, lambda: None)
             watcher.deliver(ledger, {}, {}, lambda: None)
         self.assertEqual(send.call_count, 1)
         self.assertEqual(ledger['pending'], {})
+
+    def test_retired_notion_destination_is_dropped_without_retry_or_redelivery(self):
+        only, mixed = job('a:1'), job('a:2')
+        ledger = {'pending': {
+            only['id']: {'job': only, 'destinations': ['notion'], 'tries': {'notion': 19}},
+            mixed['id']: {'job': mixed, 'destinations': ['notion', 'discord:HOOK']}}}
+        sent = ([{'mid': 'm', 'cid': 'c', 'ts': 1, 'job': mixed}], set())
+        with patch.dict(os.environ, {'HOOK': 'test'}), \
+             patch.object(watcher, 'notify_discord', return_value=sent) as send:
+            watcher.deliver(ledger, {'max_delivery_attempts': 20}, {}, lambda: None)
+            watcher.deliver(ledger, {'max_delivery_attempts': 20}, {}, lambda: None)
+        send.assert_called_once_with('test', [mixed])
+        self.assertEqual(ledger['pending'], {})
+        self.assertEqual(ledger['dead'], {})
 
     def test_source_failure_reported(self):
         watcher.SOURCE_HEALTH.clear()
@@ -392,107 +399,6 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(watcher.main([]), 0)
             self.assertEqual(os.environ['DISCORD_WEBHOOK_MEMBER'], 'https://example.invalid/hook')
         self.assertTrue((self.root/'delivery_state.json').exists())
-
-
-class NotionTests(unittest.TestCase):
-    def setUp(self):
-        notion._PAGE_CACHE.clear()
-        self.addCleanup(notion._PAGE_CACHE.clear)
-
-    def test_saved_row_updated_in_place_with_reminder(self):
-        j = job()
-        saved = page(j)
-        with patch.object(notion, '_notion', side_effect=[{'results': [saved]}, {'id': saved['id']}]) as api, \
-             patch.object(notion, '_add_row') as add:
-            result = notion._upsert_row('db', j, 'Applied')
-        add.assert_not_called()
-        self.assertEqual(result['id'], saved['id'])
-        props = api.call_args.args[2]['properties']
-        self.assertEqual(props['Status']['select']['name'], 'Applied')
-        self.assertIn('start', props['Follow-up']['date'])
-
-    def test_late_pin_does_not_downgrade_applied(self):
-        j = job()
-        with patch.object(notion, '_notion', return_value={'results': [page(j, 'Applied')]}) as api:
-            notion._upsert_row('db', j, 'Saved')
-        self.assertEqual(api.call_count, 1)
-
-    def test_interview_not_downgraded_on_applied_link(self):
-        j = job()
-        with patch.object(notion, '_notion', return_value={'results': [page(j, 'Interview')]}) as api:
-            notion._upsert_row('db', j, 'Applied')
-        self.assertEqual(api.call_count, 1)
-
-    def test_lookup_failure_never_creates_duplicate(self):
-        with patch.object(notion, '_notion', return_value=None), patch.object(notion, '_add_row') as add:
-            self.assertIsNone(notion._upsert_row('db', job(), 'Saved'))
-        add.assert_not_called()
-
-    def test_existing_tracking_parameters_reconcile(self):
-        j = job()
-        existing = page({**j, 'url': j['url'] + '?utm_source=discord'})
-        with patch.object(notion, '_notion', return_value={'results': [existing]}), patch.object(notion, '_add_row') as add:
-            self.assertIsNotNone(notion._upsert_row('db', j, 'Saved'))
-        add.assert_not_called()
-
-    def test_failed_applied_is_pending_after_cursor_advance(self):
-        state = {'users': {}, 'applied_after': '1'}
-        msg = {'id': '2', 'author': {'id': 'u', 'username': 'member'},
-               'content': 'https://careers.example.com/job?gh_jid=123&utm_source=x'}
-        def ensure(u, parent, days):
-            u['db'] = 'db'
-            return True
-        with patch.dict(os.environ, {'APPLIED_CHANNEL_ID': 'c'}), \
-             patch.object(notion, '_channel_messages', return_value=[msg]), \
-             patch.object(notion, '_save'), patch.object(notion, '_ensure_tracker', side_effect=ensure), \
-             patch.object(notion, '_parse_job_from_url', return_value=('Example', 'Intern', 'TX')), \
-             patch.object(notion, '_upsert_row', return_value=None), patch.object(notion, '_react') as react:
-            notion._sync_applied(state, 'token', 'parent')
-        self.assertEqual(state['applied_after'], '2')
-        self.assertIn('2:0', state['pending_applied'])
-        self.assertIn('gh_jid=123', state['pending_applied']['2:0']['url'])
-        react.assert_not_called()
-        with patch.dict(os.environ, {'APPLIED_CHANNEL_ID': 'c'}), \
-             patch.object(notion, '_channel_messages', return_value=[]), patch.object(notion, '_save'), \
-             patch.object(notion, '_ensure_tracker', side_effect=ensure), \
-             patch.object(notion, '_upsert_row', return_value={'id': 'page'}), patch.object(notion, '_react'):
-            notion._sync_applied(state, 'token', 'parent')
-        self.assertEqual(state['pending_applied'], {})
-
-    def test_followups_only_for_due_applied(self):
-        due = page(job(), 'Applied')
-        due['properties']['Follow-up'] = {'date': {'start': '2000-01-01'}}
-        finished = copy.deepcopy(due)
-        finished['properties']['Status']['select']['name'] = 'Offer'
-        with patch.object(notion, '_pages', return_value=[due, finished]):
-            self.assertEqual(notion._follow_ups('db'), ['SWE Intern'])
-
-    def test_master_retry_finds_existing_page(self):
-        with patch.object(notion, '_state', return_value={'master_db': 'db'}), \
-             patch.object(notion, '_notion', return_value={'results': [page(job())]}), \
-             patch.object(notion, '_add_row') as add:
-            self.assertTrue(notion.log_master(job()))
-        add.assert_not_called()
-
-    def test_ambiguous_create_not_blindly_retried(self):
-        with patch.dict(os.environ, {'NOTION_TOKEN': 'test'}), \
-             patch.object(notion.requests, 'request', side_effect=requests.Timeout()) as api:
-            self.assertIsNone(notion._notion('POST', '/pages', {}))
-        self.assertEqual(api.call_count, 1)
-
-    def test_applied_batch_pagination_retains_every_link(self):
-        state = {'users': {}, 'applied_after': '1'}
-        messages = [{'id': str(i), 'author': {'id': 'u'},
-                     'content': f'https://example.com/jobs/{i}'} for i in range(2, 102)]
-        second = [{'id': '102', 'author': {'id': 'u'}, 'content': 'https://example.com/jobs/102'}]
-        with patch.dict(os.environ, {'APPLIED_CHANNEL_ID': 'c'}), \
-             patch.object(notion, '_channel_messages', side_effect=[messages, second]) as fetch, \
-             patch.object(notion, 'MAX_APPLIED_LINKS_PER_RUN', 1000), \
-             patch.object(notion, '_save'), patch.object(notion, '_ensure_tracker', return_value=False):
-            notion._sync_applied(state, 'token', 'parent')
-        self.assertEqual(fetch.call_args_list[1].args[2], '101')
-        self.assertEqual(len(state['pending_applied']), 101)
-        self.assertEqual(state['applied_after'], '102')
 
 
 if __name__ == '__main__':

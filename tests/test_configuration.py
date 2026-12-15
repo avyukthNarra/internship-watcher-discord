@@ -38,7 +38,8 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_partial_credentials_do_not_enable_delivery(self):
         self.assertFalse(notifications_enabled({}, {"SMTP_USER": "member"}))
-        self.assertFalse(notifications_enabled({}, {"NOTION_TOKEN": "token"}))
+        self.assertFalse(notifications_enabled(
+            {}, {"NOTION_TOKEN": "token", "NOTION_PARENT_PAGE_ID": "parent"}))
         self.assertTrue(notifications_enabled({}, {"SMTP_USER": "member", "SMTP_PASS": "password"}))
         cfg = {"profiles": {"u": {"webhook_env": "DISCORD_WEBHOOK_MEMBER"}}}
         self.assertTrue(notifications_enabled(cfg, {"DISCORD_WEBHOOK_MEMBER": "hook"}))
